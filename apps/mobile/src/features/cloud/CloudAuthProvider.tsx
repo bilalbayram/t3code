@@ -3,8 +3,11 @@ import { resourceCache } from "@clerk/expo/resource-cache";
 import { tokenCache } from "@clerk/expo/token-cache";
 import type { ReactNode } from "react";
 
-import { setAgentAwarenessRelayTokenProvider } from "../agent-awareness/remoteRegistration";
-import { cloudAccountService, deactivateCloudRelayAccount } from "./cloudAccountService";
+import {
+  activateCloudRelayAccount,
+  cloudAccountService,
+  deactivateCloudRelayAccount,
+} from "./cloudAccountService";
 import { resolveCloudPublicConfig, selfHostedRelayToken } from "./publicConfig";
 
 const cloudConfig = resolveCloudPublicConfig();
@@ -21,9 +24,9 @@ if (publishableKey) {
     getClerkInstance({ publishableKey, __experimental_resourceCache: resourceCache }),
   );
 } else if (selfHostedToken) {
-  // A relay you run yourself takes its token in place of a sign-in. It only carries agent
-  // awareness, so the managed relay session (T3 Connect's environments) stays off.
-  setAgentAwarenessRelayTokenProvider(async () => selfHostedToken, "self-hosted");
+  // A relay you run yourself takes its token in place of a sign-in, for everything T3 Connect
+  // does: your environments, connecting to them, notifications and Live Activities.
+  activateCloudRelayAccount("self-hosted", async () => selfHostedToken);
 } else {
   // Without cloud config no account can ever activate, so drop anything a
   // previous build with cloud enabled left registered.
