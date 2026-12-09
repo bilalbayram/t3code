@@ -1,4 +1,4 @@
-// @effect-diagnostics globalDate:off globalConsole:off -- A plain Worker outside the relay's Effect runtime.
+// @effect-diagnostics globalDate:off globalConsole:off cryptoRandomUUID:off -- A plain Worker outside the relay's Effect runtime.
 // A relay for one person: the agent-awareness half of the managed relay (infra/relay), with a shared
 // secret in place of Clerk and one D1 database in place of Postgres, queues and Axiom.
 //
@@ -74,12 +74,16 @@ async function sameSecret(a: string, b: string): Promise<boolean> {
     crypto.subtle.digest("SHA-256", encoder.encode(a)),
     crypto.subtle.digest("SHA-256", encoder.encode(b)),
   ]);
-  // Workers add timingSafeEqual to SubtleCrypto; the WebWorker lib doesn't know it.
-  return (
-    crypto.subtle as SubtleCrypto & {
-      timingSafeEqual(a: ArrayBuffer, b: ArrayBuffer): boolean;
-    }
-  ).timingSafeEqual(x, y);
+  // Workers add timingSafeEqual to SubtleCrypto; fall back to constant-time XOR in Node tests.
+  const subtle = crypto.subtle as SubtleCrypto & {
+    timingSafeEqual?: (a: ArrayBuffer, b: ArrayBuffer) => boolean;
+  };
+  if (subtle.timingSafeEqual) return subtle.timingSafeEqual(x, y);
+  const bx = new Uint8Array(x);
+  const by = new Uint8Array(y);
+  let diff = bx.length ^ by.length;
+  for (let i = 0; i < bx.length; i += 1) diff |= bx[i]! ^ by[i]!;
+  return diff === 0;
 }
 
 async function hmac(secret: string, message: string): Promise<string> {
@@ -396,6 +400,20 @@ async function registerLiveActivity(
   }
   const deviceId = body.deviceId.trim();
   const token = body.activityPushToken.trim();
+  // Mirror the managed relay: a missing device cannot receive deliveries, so tell the app to re-register it.
+  const device = await env.DB.prepare("SELECT device_id FROM devices WHERE device_id = ?1")
+    .bind(deviceId)
+    .first<{ device_id: string }>();
+  if (!device) {
+    return json(
+      {
+        _tag: "RelayMobileDeviceNotRegisteredError",
+        code: "mobile_device_not_registered",
+        traceId: crypto.randomUUID(),
+      },
+      404,
+    );
+  }
   // A new token is a new card: what the old one showed doesn't carry over.
   await env.DB.prepare(
     `INSERT INTO live_activities (device_id, activity_push_token, armed_at) VALUES (?1, ?2, ?3)
