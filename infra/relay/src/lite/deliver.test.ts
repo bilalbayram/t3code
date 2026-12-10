@@ -155,4 +155,31 @@ describe("relay-lite deliveries", () => {
       aps: { event: "update", "content-state": { name: "AgentActivity" } },
     });
   });
+
+  it("keeps a waiting card current, and lets a working one go stale without its host", () => {
+    const staleDate = (phases: ReadonlyArray<RelayAgentActivityState["phase"]>) =>
+      liveActivityRequest({
+        event: "update",
+        state: aggregateOf(
+          phases.map((phase, index) => ({
+            ...running,
+            threadId: ThreadId.make(`thread-${index}`),
+            phase,
+            updatedAt: at(0),
+          })),
+        )!,
+        alert: null,
+        nowSeconds: NOW / 1_000,
+      }).payload;
+
+    expect(staleDate(["waiting_for_input"])).toMatchObject({
+      aps: { "stale-date": NOW / 1_000 + 24 * 60 * 60 },
+    });
+    expect(staleDate(["running"])).toMatchObject({
+      aps: { "stale-date": NOW / 1_000 + 10 * 60 },
+    });
+    expect(staleDate(["waiting_for_approval", "running"])).toMatchObject({
+      aps: { "stale-date": NOW / 1_000 + 10 * 60 },
+    });
+  });
 });
