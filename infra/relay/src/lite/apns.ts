@@ -4,6 +4,7 @@
 
 import type { RelayAgentActivityAggregateState } from "@t3tools/contracts/relay";
 
+import { aggregateExpiresAt } from "../agentActivity/agentActivityAggregate.ts";
 import { MAX_SUMMARY_TEXT_LENGTH, truncateText } from "../agentActivity/agentActivityPayloads.ts";
 import type { ApnsNotificationPayload } from "../agentActivity/apnsDeliveryJobs.ts";
 
@@ -95,10 +96,21 @@ function buildLiveActivityRequest(input: LiveActivityInput): ApnsRequest {
         event: "update",
         ...(input.alert ? alertPayload(input.alert) : {}),
         "content-state": contentState(input.state),
-        "stale-date": timestamp + STALE_AFTER_SECONDS,
+        "stale-date": staleDateSeconds(input.state, timestamp),
       },
     },
   };
+}
+
+// Hosts do not re-publish waiting threads, since a fresh time would alert again. A card with
+// nothing working gets no further push, so it stays current for as long as the relay shows its rows.
+function staleDateSeconds(state: RelayAgentActivityAggregateState, nowSeconds: number): number {
+  const staleAt = nowSeconds + STALE_AFTER_SECONDS;
+  if (state.activities.some((row) => row.phase === "running" || row.phase === "starting")) {
+    return staleAt;
+  }
+  const expiresAtSeconds = Math.floor(aggregateExpiresAt(state) / 1_000);
+  return expiresAtSeconds > staleAt ? expiresAtSeconds : staleAt;
 }
 
 function fits(request: ApnsRequest): boolean {
