@@ -1,15 +1,7 @@
-// @effect-diagnostics globalDate:off globalConsole:off cryptoRandomUUID:off -- A plain Worker outside the relay's Effect runtime.
-// A relay for one person: the agent-awareness half of the managed relay (infra/relay), with a shared
-// secret in place of Clerk and one D1 database in place of Postgres, queues and Axiom.
-//
-// - The T3 server publishes thread states with `Bearer RELAY_ENVIRONMENT_CREDENTIAL`, the credential
-//   written into its relay config. The publish proof it signs is not checked: the credential is the trust.
-// - The mobile app trades RELAY_CLIENT_SECRET (built into the app as its token) for a short-lived
-//   access token at /v1/client/dpop-token, then registers devices and Live Activities with it. The
-//   DPoP proofs it sends are accepted without checking; the token alone authorises.
-// - Every registered device is the owner's, so every publish goes to every device.
-// - Like T3 Connect, the app lists your servers here and connects to one through its tunnel with a
-//   credential the relay asks that server for (connect.ts). The same client token authorises it.
+/* oxlint-disable effecttsgo/global-date, effecttsgo/global-console, effecttsgo/crypto-random-uuid -- A plain Worker outside the relay's Effect runtime. */
+// One-person Cloudflare Worker relay over D1 using shared secrets instead of Clerk.
+// Publish and DPoP proofs are not verified: RELAY_ENVIRONMENT_CREDENTIAL and RELAY_CLIENT_SECRET
+// are the trust boundary, every registered device is the owner's, and connect.ts handles tunnels.
 
 import type {
   RelayAgentActivityAggregateState,
@@ -794,6 +786,7 @@ async function adminState(request: Request, env: Env): Promise<Response> {
 const PUBLISH = /^\/v1\/environments\/([^/]+)\/threads\/([^/]+)\/agent-activity$/;
 const WAKE = /^\/v1\/environments\/[^/]+\/hooks\/wake$/;
 const LIVE_ACTIVITY_PREFERENCE = /^\/v1\/environments\/[^/]+\/live-activity-preference$/;
+const MINT_KEY_READINESS = /^\/v1\/environments\/[^/]+\/mint-key-readiness$/;
 const DEVICE = /^\/v1\/mobile\/devices\/([^/]+)$/;
 const ENVIRONMENT = /^\/v1\/environments\/([^/]+)\/(connect|status|registration)$/;
 const TUNNEL = /^\/v1\/environments\/([^/]+)\/tunnel(\/recovery)?$/;
@@ -829,11 +822,18 @@ export async function handle(request: Request, env: Env, ctx: ExecutionContext):
       ? json({ ok: true })
       : unauthorized();
   }
+  // Relay lite holds one static mint key, so there is never an older key to retire.
+  if (MINT_KEY_READINESS.test(path) && method === "POST") {
+    return (await sameSecret(bearer(request), env.RELAY_ENVIRONMENT_CREDENTIAL))
+      ? json({ manifests: [] })
+      : unauthorized();
+  }
   if (path === "/v1/client/dpop-token" && method === "POST") return exchangeToken(request, env);
   // Servers verify the relay's mint JWTs with this; it is public by design.
   if (path === "/v1/mint-public-key" && method === "GET") {
     return json({ publicKey: (await Connect.mintKey(env.RELAY_MINT_PRIVATE_KEY)).publicKeyPem });
   }
+  if (path === "/v1/cloud-mint-keys" && method === "GET") return json({ manifests: [] });
 
   const tunnel = TUNNEL.exec(path);
   if (tunnel && method === "POST") {

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   RelayAccessTokenType,
   RelayApi,
@@ -10,6 +11,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
 import * as Layer from "effect/Layer";
@@ -17,6 +19,7 @@ import * as Layer from "effect/Layer";
 import { handle, type Env } from "./worker.ts";
 
 const CLIENT_SECRET = "test-client-secret";
+const ENVIRONMENT_CREDENTIAL = "test-env-credential";
 const BASE_URL = "https://relay.example.com";
 
 function makeStubDb() {
@@ -59,7 +62,7 @@ function makeWorkerEnv(db: D1Database): Env {
   return {
     DB: db,
     RELAY_CLIENT_SECRET: CLIENT_SECRET,
-    RELAY_ENVIRONMENT_CREDENTIAL: "test-env-credential",
+    RELAY_ENVIRONMENT_CREDENTIAL: ENVIRONMENT_CREDENTIAL,
     APNS_TEAM_ID: "TEAM123456",
     APNS_KEY_ID: "TESTKEY123",
     APNS_PRIVATE_KEY: "",
@@ -98,7 +101,11 @@ function makeWorkerClient(env: Env) {
   );
   return {
     layer: Layer.succeed(HttpClient.HttpClient, httpClient),
-    drain: () => Effect.promise(() => Promise.all(pending)),
+    drain: () =>
+      Effect.forEach(pending, (promise) => Effect.promise(() => promise), {
+        concurrency: "unbounded",
+        discard: true,
+      }),
   };
 }
 
@@ -168,6 +175,51 @@ describe("relay-lite worker", () => {
         yield* worker.drain();
         expect(registered).toEqual({ ok: true });
         expect(stub.liveActivities.get("iphone-1")).toBe("activity-token-1");
+      }),
+  );
+
+  it.effect(
+    "answers cloud-mint-keys publicly and authenticates mint-key-readiness with the environment credential",
+    () =>
+      Effect.gen(function* () {
+        const stub = makeStubDb();
+        const env = makeWorkerEnv(stub.db);
+        const worker = makeWorkerClient(env);
+        const client = yield* HttpApiClient.make(RelayApi, { baseUrl: BASE_URL }).pipe(
+          Effect.provide(worker.layer),
+        );
+        const server = yield* HttpApiClient.make(RelayApi, {
+          baseUrl: BASE_URL,
+          transformClient: HttpClient.mapRequest(
+            HttpClientRequest.setHeader("authorization", `Bearer ${ENVIRONMENT_CREDENTIAL}`),
+          ),
+        }).pipe(Effect.provide(worker.layer));
+
+        const keys = yield* client.metadata.cloudMintKeys({ query: { after: "0" } });
+        expect(keys).toEqual({ manifests: [] });
+
+        const environmentId = EnvironmentId.make("env-1");
+        const unauthenticated = yield* Effect.promise(() =>
+          handle(
+            new Request(`${BASE_URL}/v1/environments/${environmentId}/mint-key-readiness`, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ generation: 1, keys: ["kid-1", "kid-2"] }),
+            }),
+            env,
+            {
+              waitUntil: () => {},
+              passThroughOnException: () => {},
+            } as unknown as ExecutionContext,
+          ),
+        );
+        expect(unauthenticated.status).toBe(401);
+
+        const ready = yield* server.server.mintKeyReadiness({
+          params: { environmentId },
+          payload: { generation: 1, keys: ["kid-1", "kid-2"] },
+        });
+        expect(ready).toEqual({ manifests: [] });
       }),
   );
 });
