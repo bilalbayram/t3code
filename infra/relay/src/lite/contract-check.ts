@@ -1,9 +1,9 @@
-// @effect-diagnostics globalDate:off globalConsole:off globalConsoleInEffect:off globalDateInEffect:off globalJsonInEffect:off -- A one-off script against a local relay.
+/* oxlint-disable effecttsgo/global-console, effecttsgo/global-console-in-effect, effecttsgo/global-date-in-effect, effecttsgo/global-json-in-effect -- A one-off script against a local relay. */
 // Drives a running relay lite with the same typed client the server and the app use, so a response
 // the app couldn't decode fails here rather than on a phone. From infra/relay:
 //   node src/lite/contract-check.ts http://localhost:8799 <client secret> <environment credential>
 
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   RelayAccessTokenType,
   RelayApi,

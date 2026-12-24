@@ -1,4 +1,4 @@
-// @effect-diagnostics globalFetch:off -- A plain Worker outside the relay's Effect runtime.
+/* oxlint-disable effecttsgo/global-fetch -- A plain Worker outside the relay's Effect runtime. */
 // APNs requests, built the same way as the managed relay's ApnsClient (infra/relay), so the app's
 // notification handler and Live Activity widget read them unchanged.
 

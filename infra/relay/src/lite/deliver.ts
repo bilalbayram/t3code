@@ -11,6 +11,7 @@ import type {
 import { statusForPhase } from "../agentActivity/agentActivityAggregate.ts";
 import {
   alertForAttentionTransition,
+  alertForFirstResult,
   alertForNewlyTerminal,
   rowPhasesChanged,
   shouldAlertForActivity,
@@ -81,6 +82,7 @@ export function shouldUpdateLiveActivity(input: {
 function liveActivityDelivery(input: {
   readonly target: Target;
   readonly aggregate: RelayAgentActivityAggregateState | null;
+  readonly state: RelayAgentActivityState | null;
   readonly nowMs: number;
   readonly replay: boolean;
 }): Delivery | "suppressed" | null {
@@ -99,6 +101,7 @@ function liveActivityDelivery(input: {
   }
   const next = input.aggregate;
   const previous = target.lastAggregate;
+  const { state } = input;
   if (
     !shouldUpdateLiveActivity({
       previous,
@@ -127,7 +130,16 @@ function liveActivityDelivery(input: {
           preferences: target.preferences,
           nowMs: input.nowMs,
           includeUnobserved: true,
-        })),
+        }) ??
+        (previous === null && state
+          ? alertForFirstResult({
+              nextAggregate: next,
+              preferences: target.preferences,
+              nowMs: input.nowMs,
+              isPublished: (row) =>
+                row.environmentId === state.environmentId && row.threadId === state.threadId,
+            })
+          : null)),
   };
 }
 

@@ -1,4 +1,4 @@
-// @effect-diagnostics globalFetch:off globalDate:off cryptoRandomUUID:off -- A plain Worker outside the relay's Effect runtime.
+/* oxlint-disable effecttsgo/global-fetch, effecttsgo/global-date, effecttsgo/crypto-random-uuid -- A plain Worker outside the relay's Effect runtime. */
 // The T3 Connect half of relay lite: the app lists your T3 servers here, and the relay asks a
 // server, through its tunnel, for a credential bound to the app's proof key. The JWTs are the
 // managed relay's (EnvironmentConnector), signed with the relay's Ed25519 mint key, which each

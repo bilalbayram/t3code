@@ -1,6 +1,6 @@
-// @effect-diagnostics globalDate:off -- Fixed instants for the plain functions under test.
+/* oxlint-disable effecttsgo/global-date -- Fixed instants for the plain functions under test. */
 import { describe, expect, it } from "@effect/vitest";
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { RelayAgentActivityState } from "@t3tools/contracts/relay";
 
 import { makeAggregateState } from "../agentActivity/agentActivityAggregate.ts";
@@ -101,6 +101,44 @@ describe("relay-lite deliveries", () => {
       kind: "live_activity_update",
       token: "activity-token",
       alert: { title: "Agent notifications", body: "Done: bayram.io" },
+    });
+  });
+
+  it("alerts when a terminal result is a freshly armed Live Activity's first content, not on replay", () => {
+    const card: Target = {
+      ...phone,
+      activityPushToken: "activity-token",
+      armedAt: at(-30_000),
+    };
+    const earlier = {
+      ...running,
+      threadId: ThreadId.make("earlier"),
+      threadTitle: "Older result",
+      phase: "completed" as const,
+      updatedAt: at(-20_000),
+    };
+    const sideChat = {
+      ...running,
+      threadId: ThreadId.make("side-chat"),
+      threadTitle: "Side question",
+      phase: "completed" as const,
+      updatedAt: at(-500),
+    };
+    const aggregate = aggregateOf([earlier, sideChat], sideChat);
+
+    expect(
+      chooseDelivery({ target: card, aggregate, state: sideChat, nowMs: NOW, replay: false }),
+    ).toMatchObject({
+      kind: "live_activity_update",
+      token: "activity-token",
+      alert: { title: "Side question", body: "Done: bayram.io" },
+    });
+    expect(
+      chooseDelivery({ target: card, aggregate, state: null, nowMs: NOW, replay: true }),
+    ).toMatchObject({
+      kind: "live_activity_update",
+      token: "activity-token",
+      alert: null,
     });
   });
 
