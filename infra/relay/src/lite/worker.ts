@@ -655,7 +655,19 @@ async function environmentStatus(
   );
 }
 
-async function unlinkEnvironment(env: Env, environmentId: string): Promise<Response> {
+async function unlinkEnvironment(
+  env: Env,
+  environmentId: string,
+  linkedAt: string | null,
+): Promise<Response> {
+  if (linkedAt !== null) {
+    const row = await environmentRow(env, environmentId);
+    if (!row || row.linked_at !== linkedAt) return json({ ok: false });
+    await env.DB.prepare("DELETE FROM environments WHERE environment_id = ?1 AND linked_at = ?2")
+      .bind(environmentId, linkedAt)
+      .run();
+    return json({ ok: true });
+  }
   await env.DB.prepare("DELETE FROM environments WHERE environment_id = ?1")
     .bind(environmentId)
     .run();
@@ -867,7 +879,10 @@ export async function handle(request: Request, env: Env, ctx: ExecutionContext):
     if (path === "/v1/client/devices" && method === "GET") return listDevices(env, 1);
     if (path === "/v2/client/devices" && method === "GET") return listDevices(env, 2);
     const link = ENVIRONMENT_LINK.exec(path);
-    if (link && method === "DELETE") return unlinkEnvironment(env, decodeURIComponent(link[1]!));
+    if (link && method === "DELETE") {
+      const linkedAt = url.searchParams.get("linkedAt")?.trim() || null;
+      return unlinkEnvironment(env, decodeURIComponent(link[1]!), linkedAt);
+    }
   }
   // The app's telemetry goes to the relay's origin; there's nowhere to keep it, so it's dropped.
   if (path === "/v1/mobile/observe") return new Response(null, { status: 204 });

@@ -25,6 +25,17 @@ const BASE_URL = "https://relay.example.com";
 function makeStubDb() {
   const devices = new Set<string>();
   const liveActivities = new Map<string, string>();
+  const environments = new Map<
+    string,
+    {
+      environment_id: string;
+      label: string;
+      http_base_url: string;
+      ws_base_url: string;
+      lan_url: string | null;
+      linked_at: string;
+    }
+  >();
   const prepare = (sql: string) => {
     let args: ReadonlyArray<unknown> = [];
     const statement = {
@@ -37,6 +48,10 @@ function makeStubDb() {
           const deviceId = String(args[0] ?? "");
           return (devices.has(deviceId) ? { device_id: deviceId } : null) as T | null;
         }
+        if (sql.includes("FROM environments WHERE environment_id")) {
+          const environmentId = String(args[0] ?? "");
+          return (environments.get(environmentId) ?? null) as T | null;
+        }
         return null;
       },
       all: async <T>() => ({ results: [] as T[] }),
@@ -45,6 +60,14 @@ function makeStubDb() {
           devices.add(String(args[0] ?? ""));
         } else if (sql.includes("INSERT INTO live_activities")) {
           liveActivities.set(String(args[0] ?? ""), String(args[1] ?? ""));
+        } else if (
+          sql.includes("DELETE FROM environments WHERE environment_id = ?1 AND linked_at = ?2")
+        ) {
+          const id = String(args[0] ?? "");
+          const linkedAt = String(args[1] ?? "");
+          if (environments.get(id)?.linked_at === linkedAt) environments.delete(id);
+        } else if (sql.includes("DELETE FROM environments WHERE environment_id = ?1")) {
+          environments.delete(String(args[0] ?? ""));
         }
         return { success: true };
       },
@@ -54,6 +77,7 @@ function makeStubDb() {
   return {
     devices,
     liveActivities,
+    environments,
     db: { prepare } as unknown as D1Database,
   };
 }
@@ -220,6 +244,67 @@ describe("relay-lite worker", () => {
           payload: { generation: 1, keys: ["kid-1", "kid-2"] },
         });
         expect(ready).toEqual({ manifests: [] });
+      }),
+  );
+
+  it.effect(
+    "unlinks an environment only when linkedAt matches, or unconditionally when linkedAt is omitted",
+    () =>
+      Effect.gen(function* () {
+        const stub = makeStubDb();
+        const environmentId = EnvironmentId.make("env-unlink");
+        stub.environments.set(environmentId, {
+          environment_id: environmentId,
+          label: "Desk",
+          http_base_url: "https://desk.example.com/",
+          ws_base_url: "wss://desk.example.com/",
+          lan_url: null,
+          linked_at: "2026-12-29T00:00:00.000Z",
+        });
+        const worker = makeWorkerClient(makeWorkerEnv(stub.db));
+        const client = yield* HttpApiClient.make(RelayApi, { baseUrl: BASE_URL }).pipe(
+          Effect.provide(worker.layer),
+        );
+        const headers = { authorization: `Bearer ${CLIENT_SECRET}` };
+
+        const stale = yield* client.client.unlinkEnvironment({
+          headers,
+          params: { environmentId },
+          query: { linkedAt: "2026-12-28T00:00:00.000Z" },
+        });
+        expect(stale).toEqual({ ok: false });
+        expect(stub.environments.has(environmentId)).toBe(true);
+
+        const matched = yield* client.client.unlinkEnvironment({
+          headers,
+          params: { environmentId },
+          query: { linkedAt: "2026-12-29T00:00:00.000Z" },
+        });
+        expect(matched).toEqual({ ok: true });
+        expect(stub.environments.has(environmentId)).toBe(false);
+
+        const missing = yield* client.client.unlinkEnvironment({
+          headers,
+          params: { environmentId },
+          query: { linkedAt: "2026-12-29T00:00:00.000Z" },
+        });
+        expect(missing).toEqual({ ok: false });
+
+        stub.environments.set(environmentId, {
+          environment_id: environmentId,
+          label: "Desk",
+          http_base_url: "https://desk.example.com/",
+          ws_base_url: "wss://desk.example.com/",
+          lan_url: null,
+          linked_at: "2026-12-29T01:00:00.000Z",
+        });
+        const unconditional = yield* client.client.unlinkEnvironment({
+          headers,
+          params: { environmentId },
+          query: {},
+        });
+        expect(unconditional).toEqual({ ok: true });
+        expect(stub.environments.has(environmentId)).toBe(false);
       }),
   );
 });

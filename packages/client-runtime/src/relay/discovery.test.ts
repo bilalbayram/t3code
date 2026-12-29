@@ -62,7 +62,10 @@ function status(
   };
 }
 
-const makeHarness = Effect.fn("RelayDiscoveryTest.makeHarness")(function* () {
+const makeHarness = Effect.fn("RelayDiscoveryTest.makeHarness")(function* (options?: {
+  readonly accountId?: string;
+  readonly initialToken?: string | null;
+}) {
   const networkStatus = yield* SubscriptionRef.make<NetworkStatus>("online");
   const listCalls = yield* Ref.make(0);
   const listCallCount = yield* SubscriptionRef.make(0);
@@ -71,8 +74,11 @@ const makeHarness = Effect.fn("RelayDiscoveryTest.makeHarness")(function* () {
     yield* Ref.make<ReadonlyArray<RelayClientEnvironmentRecord>>(environments);
   const listFailure = yield* Ref.make<ManagedRelay.ManagedRelayClientError | null>(null);
   const secondListCall = yield* Deferred.make<void>();
-  const clerkToken = yield* Ref.make<string | null>(fakeClerkToken("account-1"));
-  const sessionIdentity = { accountId: "account-1" };
+  const accountId = options?.accountId ?? "account-1";
+  const clerkToken = yield* Ref.make<string | null>(
+    options?.initialToken !== undefined ? options.initialToken : fakeClerkToken(accountId),
+  );
+  const sessionIdentity = { accountId };
   const wakeups = yield* SubscriptionRef.make<{
     readonly sequence: number;
     readonly reason: ConnectionWakeups.ConnectionWakeup;
@@ -781,4 +787,28 @@ describe("RelayEnvironmentDiscovery", () => {
       }),
     );
   });
+
+  it.effect("lists environments for a self-hosted session using an opaque non-JWT token", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({
+        accountId: "self-hosted",
+        initialToken: "opaque-self-hosted-secret",
+      });
+      yield* Effect.gen(function* () {
+        const discovery = yield* RelayEnvironmentDiscovery.RelayEnvironmentDiscovery;
+        const requests = yield* Ref.get(harness.statusRequests);
+        for (const environment of environments) {
+          yield* Deferred.succeed(
+            requests.get(environment.environmentId)!,
+            status(environment, "online"),
+          );
+        }
+        yield* discovery.refresh;
+        const state = yield* SubscriptionRef.get(discovery.state);
+        expect(Option.isNone(state.error)).toBe(true);
+        expect(state.listed).toBe(true);
+        expect(state.environments.size).toBe(environments.length);
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
 });

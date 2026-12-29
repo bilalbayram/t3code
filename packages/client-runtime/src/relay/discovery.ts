@@ -308,9 +308,14 @@ export const make = Effect.fn("RelayEnvironmentDiscovery.make")(function* (
       if ((yield* Ref.get(accountGeneration)) !== generation) {
         return;
       }
-      const accountId = yield* relayAccountId(clerkToken);
-      // This list decides which machines the client keeps, so it has to be the signed-in account's.
       const identity = Option.getOrUndefined(yield* session.identity);
+      const tokenAccountId = yield* relayAccountId(clerkToken);
+      // Self-hosted relay builds use an opaque shared secret rather than a Clerk JWT for the sole account.
+      const accountId =
+        Option.isNone(tokenAccountId) && identity?.accountId === "self-hosted"
+          ? Option.some(identity.accountId)
+          : tokenAccountId;
+      // This list decides which machines the client keeps, so it has to be the signed-in account's.
       if (Option.isNone(accountId) || accountId.value !== identity?.accountId) {
         return yield* new ConnectionBlockedError({
           reason: "authentication",
