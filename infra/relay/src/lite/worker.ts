@@ -201,6 +201,11 @@ function toTarget(row: TargetRow): Target {
   };
 }
 
+function liveActivityEnvironmentId(target: Target): string | undefined {
+  const value = target.preferences?.liveActivityEnvironmentId;
+  return nonEmpty(value) ? value.trim() : undefined;
+}
+
 function credentials(env: Env): Apns.ApnsCredentials {
   return { teamId: env.APNS_TEAM_ID, keyId: env.APNS_KEY_ID, privateKeyPem: env.APNS_PRIVATE_KEY };
 }
@@ -278,17 +283,47 @@ async function fanOut(
   rows: TargetRow[],
   state: RelayAgentActivityState | null,
   replay: boolean,
+  publishedEnvironmentId?: string,
 ): Promise<RelayDeliveryResult[]> {
   const now = new Date();
   const nowMs = now.getTime();
-  const aggregate = makeAggregateState({
-    activeStates: await activeStates(env),
-    terminalState: state && isTerminalPhase(state) ? state : null,
-    nowMs,
-  });
+  const states = await activeStates(env);
+  const terminalState = state && isTerminalPhase(state) ? state : null;
+  const aggregates = new Map<string | undefined, RelayAgentActivityAggregateState | null>();
+  const aggregateFor = (environmentId: string | undefined) => {
+    if (!aggregates.has(environmentId)) {
+      aggregates.set(
+        environmentId,
+        makeAggregateState({
+          environmentId,
+          activeStates: states,
+          terminalState,
+          nowMs,
+        }),
+      );
+    }
+    return aggregates.get(environmentId) ?? null;
+  };
   const results = await Promise.all(
     rows.map((row) => {
-      const delivery = chooseDelivery({ target: toTarget(row), aggregate, state, nowMs, replay });
+      const target = toTarget(row);
+      const filterEnvironmentId = target.activityPushToken
+        ? liveActivityEnvironmentId(target)
+        : undefined;
+      // An excluded publish can still send a normal notification without touching the filtered card.
+      const excluded = Boolean(
+        !replay &&
+        publishedEnvironmentId &&
+        filterEnvironmentId &&
+        filterEnvironmentId !== publishedEnvironmentId,
+      );
+      const delivery = chooseDelivery({
+        target: excluded ? { ...target, activityPushToken: null } : target,
+        aggregate: excluded ? null : aggregateFor(filterEnvironmentId),
+        state,
+        nowMs,
+        replay,
+      });
       return delivery ? deliver(env, row, delivery, now) : null;
     }),
   );
@@ -325,7 +360,7 @@ async function publish(
       .bind(environmentId, threadId)
       .run();
   }
-  const deliveries = await fanOut(env, await targets(env), state, false);
+  const deliveries = await fanOut(env, await targets(env), state, false, environmentId);
   return json({ ok: true, deliveries });
 }
 
@@ -422,13 +457,26 @@ async function registerLiveActivity(
   return json({ ok: true });
 }
 
-async function snapshot(env: Env): Promise<Response> {
-  const aggregate = makeAggregateState({
-    activeStates: await activeStates(env),
-    terminalState: null,
-    nowMs: Date.now(),
+async function snapshot(env: Env, environmentId?: string): Promise<Response> {
+  const states = await activeStates(env);
+  const nowMs = Date.now();
+  return json({
+    aggregate: makeAggregateState({
+      activeStates: states,
+      terminalState: null,
+      nowMs,
+    }),
+    ...(environmentId
+      ? {
+          liveActivityAggregate: makeAggregateState({
+            environmentId,
+            activeStates: states,
+            terminalState: null,
+            nowMs,
+          }),
+        }
+      : {}),
   });
-  return json({ aggregate });
 }
 
 async function unregisterDevice(env: Env, deviceId: string): Promise<Response> {
@@ -472,12 +520,17 @@ async function sweep(env: Env): Promise<void> {
     (row) => row.activity_push_token && (row.last_delivery_at ?? row.armed_at ?? "") < idleBefore,
   );
   if (idle.length === 0) return;
-  const aggregate = makeAggregateState({
-    activeStates: await activeStates(env),
-    terminalState: null,
-    nowMs,
-  });
-  if (aggregate === null) await fanOut(env, idle, null, true);
+  const states = await activeStates(env);
+  const toEnd = idle.filter(
+    (row) =>
+      makeAggregateState({
+        environmentId: liveActivityEnvironmentId(toTarget(row)),
+        activeStates: states,
+        terminalState: null,
+        nowMs,
+      }) === null,
+  );
+  if (toEnd.length > 0) await fanOut(env, toEnd, null, true);
 }
 
 async function environmentRow(
@@ -893,7 +946,10 @@ export async function handle(request: Request, env: Env, ctx: ExecutionContext):
     if (path === "/v1/mobile/devices" && method === "POST") return registerDevice(request, env);
     if (path === "/v1/mobile/live-activities" && method === "POST")
       return registerLiveActivity(request, env, ctx);
-    if (path === "/v1/mobile/agent-activity" && method === "GET") return snapshot(env);
+    if (path === "/v1/mobile/agent-activity" && method === "GET") {
+      const environmentId = url.searchParams.get("liveActivityEnvironmentId")?.trim() || undefined;
+      return snapshot(env, environmentId);
+    }
     const device = DEVICE.exec(path);
     if (device && method === "DELETE") return unregisterDevice(env, decodeURIComponent(device[1]!));
   }

@@ -90,7 +90,7 @@ const program = Effect.gen(function* () {
   });
   console.log("publish", JSON.stringify(published));
 
-  const snapshot = yield* client.mobile.getAgentActivitySnapshot({ headers });
+  const snapshot = yield* client.mobile.getAgentActivitySnapshot({ headers, query: {} });
   console.log(
     "snapshot",
     snapshot.aggregate?.activeCount,

@@ -1,5 +1,5 @@
-import { describe, expect, it } from "@effect/vitest";
-import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { describe, expect, it, vi } from "@effect/vitest";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   RelayAccessTokenType,
   RelayApi,
@@ -16,6 +16,7 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
 import * as Layer from "effect/Layer";
 
+import * as Apns from "./apns.ts";
 import { handle, type Env } from "./worker.ts";
 
 const CLIENT_SECRET = "test-client-secret";
@@ -23,8 +24,27 @@ const ENVIRONMENT_CREDENTIAL = "test-env-credential";
 const BASE_URL = "https://relay.example.com";
 
 function makeStubDb() {
-  const devices = new Set<string>();
-  const liveActivities = new Map<string, string>();
+  const devices = new Map<
+    string,
+    {
+      device_id: string;
+      platform: string;
+      bundle_id: string | null;
+      aps_environment: string | null;
+      push_token: string | null;
+      preferences_json: string;
+    }
+  >();
+  const liveActivities = new Map<
+    string,
+    {
+      activity_push_token: string | null;
+      armed_at: string | null;
+      last_aggregate_json: string | null;
+      last_delivery_at: string | null;
+    }
+  >();
+  const activityRows = new Map<string, string>();
   const environments = new Map<
     string,
     {
@@ -54,12 +74,70 @@ function makeStubDb() {
         }
         return null;
       },
-      all: async <T>() => ({ results: [] as T[] }),
+      all: async <T>() => {
+        if (sql.includes("SELECT state_json FROM activity_rows")) {
+          return {
+            results: [...activityRows.values()].map((state_json) => ({ state_json })) as T[],
+          };
+        }
+        if (sql.includes("FROM devices d LEFT JOIN live_activities l")) {
+          const deviceId = args[0] === undefined ? null : String(args[0]);
+          const rows = [...devices.values()]
+            .filter(
+              (device) => device.platform === "ios" && (!deviceId || device.device_id === deviceId),
+            )
+            .map((device) => {
+              const activity = liveActivities.get(device.device_id);
+              return {
+                ...device,
+                activity_push_token: activity?.activity_push_token ?? null,
+                armed_at: activity?.armed_at ?? null,
+                last_aggregate_json: activity?.last_aggregate_json ?? null,
+                last_delivery_at: activity?.last_delivery_at ?? null,
+              };
+            });
+          return { results: rows as T[] };
+        }
+        return { results: [] as T[] };
+      },
       run: async () => {
         if (sql.includes("INSERT INTO devices")) {
-          devices.add(String(args[0] ?? ""));
+          const deviceId = String(args[0] ?? "");
+          devices.set(deviceId, {
+            device_id: deviceId,
+            platform: String(args[2] ?? "ios"),
+            bundle_id: (args[3] as string | null) ?? null,
+            aps_environment: (args[4] as string | null) ?? null,
+            push_token: (args[5] as string | null) ?? null,
+            preferences_json: String(args[6] ?? "null"),
+          });
         } else if (sql.includes("INSERT INTO live_activities")) {
-          liveActivities.set(String(args[0] ?? ""), String(args[1] ?? ""));
+          const deviceId = String(args[0] ?? "");
+          const token = String(args[1] ?? "");
+          const armedAt = String(args[2] ?? "");
+          const existing = liveActivities.get(deviceId);
+          liveActivities.set(deviceId, {
+            activity_push_token: token,
+            armed_at:
+              existing?.activity_push_token === token ? (existing.armed_at ?? armedAt) : armedAt,
+            last_aggregate_json:
+              existing?.activity_push_token === token ? existing.last_aggregate_json : null,
+            last_delivery_at:
+              existing?.activity_push_token === token ? existing.last_delivery_at : null,
+          });
+        } else if (sql.includes("UPDATE live_activities SET last_aggregate_json")) {
+          const existing = liveActivities.get(String(args[0] ?? ""));
+          if (existing) {
+            existing.last_aggregate_json = String(args[1] ?? "");
+            existing.last_delivery_at = String(args[2] ?? "");
+          }
+        } else if (sql.includes("INSERT INTO activity_rows")) {
+          activityRows.set(
+            `${String(args[0] ?? "")}:${String(args[1] ?? "")}`,
+            String(args[2] ?? ""),
+          );
+        } else if (sql.includes("DELETE FROM activity_rows")) {
+          activityRows.delete(`${String(args[0] ?? "")}:${String(args[1] ?? "")}`);
         } else if (
           sql.includes("DELETE FROM environments WHERE environment_id = ?1 AND linked_at = ?2")
         ) {
@@ -77,6 +155,7 @@ function makeStubDb() {
   return {
     devices,
     liveActivities,
+    activityRows,
     environments,
     db: { prepare } as unknown as D1Database,
   };
@@ -198,7 +277,166 @@ describe("relay-lite worker", () => {
         });
         yield* worker.drain();
         expect(registered).toEqual({ ok: true });
-        expect(stub.liveActivities.get("iphone-1")).toBe("activity-token-1");
+        expect(stub.liveActivities.get("iphone-1")?.activity_push_token).toBe("activity-token-1");
+      }),
+  );
+
+  it.effect(
+    "filters snapshot and Live Activity deliveries by liveActivityEnvironmentId while keeping alerts global",
+    () =>
+      Effect.gen(function* () {
+        const fixedNowIso = "2026-12-31T12:00:00.000Z";
+        vi.useFakeTimers({ toFake: ["Date"] });
+        vi.setSystemTime(fixedNowIso);
+        using _restoreDate = { [Symbol.dispose]: () => vi.useRealTimers() };
+
+        const stub = makeStubDb();
+        const worker = makeWorkerClient(makeWorkerEnv(stub.db));
+        const client = yield* HttpApiClient.make(RelayApi, { baseUrl: BASE_URL }).pipe(
+          Effect.provide(worker.layer),
+        );
+        const server = yield* HttpApiClient.make(RelayApi, {
+          baseUrl: BASE_URL,
+          transformClient: HttpClient.mapRequest(
+            HttpClientRequest.setHeader("authorization", `Bearer ${ENVIRONMENT_CREDENTIAL}`),
+          ),
+        }).pipe(Effect.provide(worker.layer));
+
+        const sent: Array<{ token: string; request: Apns.ApnsRequest }> = [];
+        using _apnsSend = vi
+          .spyOn(Apns, "send")
+          .mockImplementation(async (_credentials, target, request) => {
+            sent.push({ token: target.token, request });
+            return { ok: true, status: 200, reason: null, apnsId: "apns-1" };
+          });
+
+        const token = yield* client.token.exchangeDpopAccessToken({
+          headers: { dpop: "proof" },
+          payload: {
+            grant_type: RelayDpopTokenExchangeGrantType,
+            subject_token: CLIENT_SECRET,
+            subject_token_type: RelayJwtSubjectTokenType,
+            requested_token_type: RelayAccessTokenType,
+            resource: BASE_URL,
+            scope: "mobile:registration",
+            client_id: "t3-mobile",
+          },
+        });
+        const headers = { authorization: `DPoP ${token.access_token}`, dpop: "proof" };
+
+        const home = EnvironmentId.make("home");
+        const work = EnvironmentId.make("work");
+        const basePreferences = {
+          notificationsEnabled: true,
+          liveActivitiesEnabled: true,
+          notifyOnApproval: true,
+          notifyOnInput: true,
+          notifyOnCompletion: true,
+          notifyOnFailure: true,
+        };
+
+        yield* client.mobile.registerDevice({
+          headers,
+          payload: {
+            deviceId: "phone",
+            label: "Phone",
+            platform: "ios",
+            iosMajorVersion: 26,
+            bundleId: "io.example.t3code",
+            apsEnvironment: "production",
+            pushToken: "phone-alert",
+            preferences: { ...basePreferences, liveActivityEnvironmentId: home },
+          },
+        });
+        yield* client.mobile.registerDevice({
+          headers,
+          payload: {
+            deviceId: "tablet",
+            label: "Tablet",
+            platform: "ios",
+            iosMajorVersion: 26,
+            bundleId: "io.example.t3code",
+            apsEnvironment: "production",
+            pushToken: "tablet-alert",
+            preferences: basePreferences,
+          },
+        });
+
+        const publish = (
+          environmentId: EnvironmentId,
+          threadId: string,
+          phase: "running" | "waiting_for_approval" = "running",
+        ) =>
+          server.server.publishAgentActivity({
+            params: { environmentId, threadId: ThreadId.make(threadId) },
+            payload: {
+              proof: "unchecked",
+              state: {
+                environmentId,
+                threadId: ThreadId.make(threadId),
+                projectTitle: "Project",
+                threadTitle: threadId,
+                phase,
+                headline: "Working",
+                modelTitle: "Model",
+                updatedAt: fixedNowIso,
+                deepLink: `/threads/${environmentId}/${threadId}`,
+              },
+            },
+          });
+
+        yield* publish(work, "other");
+        yield* publish(home, "selected");
+
+        const filteredSnapshot = yield* client.mobile.getAgentActivitySnapshot({
+          headers,
+          query: { liveActivityEnvironmentId: home },
+        });
+        expect(filteredSnapshot.aggregate?.activeCount).toBe(2);
+        expect(filteredSnapshot.liveActivityAggregate?.activeCount).toBe(1);
+        expect(
+          filteredSnapshot.liveActivityAggregate?.activities.map((a) => a.environmentId),
+        ).toEqual([home]);
+
+        const globalSnapshot = yield* client.mobile.getAgentActivitySnapshot({
+          headers,
+          query: {},
+        });
+        expect(globalSnapshot.aggregate?.activeCount).toBe(2);
+        expect(globalSnapshot.liveActivityAggregate).toBeUndefined();
+
+        sent.length = 0;
+        yield* client.mobile.registerLiveActivity({
+          headers,
+          payload: { deviceId: "phone", activityPushToken: "la-phone" },
+        });
+        yield* client.mobile.registerLiveActivity({
+          headers,
+          payload: { deviceId: "tablet", activityPushToken: "la-tablet" },
+        });
+        yield* worker.drain();
+
+        const liveProps = (activityToken: string) => {
+          const match = sent.find((entry) => entry.token === activityToken);
+          if (!match) throw new Error(`expected APNs delivery for ${activityToken}`);
+          const aps = (match.request.payload as { aps: { "content-state": { props: string } } })
+            .aps;
+          return JSON.parse(aps["content-state"].props) as {
+            activeCount: number;
+            activities: Array<{ environmentId: string }>;
+          };
+        };
+        expect(liveProps("la-phone")).toMatchObject({
+          activeCount: 1,
+          activities: [{ environmentId: home }],
+        });
+        expect(liveProps("la-tablet")).toMatchObject({ activeCount: 2 });
+
+        sent.length = 0;
+        yield* publish(work, "other", "waiting_for_approval");
+        expect(sent.map((entry) => entry.token)).toContain("phone-alert");
+        expect(sent.map((entry) => entry.token)).toContain("la-tablet");
+        expect(sent.map((entry) => entry.token)).not.toContain("la-phone");
       }),
   );
 
